@@ -48,16 +48,23 @@ const upload = multer({
 // static frontend (built from the 3d-vault project)
 app.use(express.static(path.join(__dirname, 'public')));
 
-// list models (name = original filename passed at upload time)
+// list models: committed static models + user uploads
 app.get('/api/models', (req, res) => {
   try {
+    // committed static models (survive deploys)
+    const staticModels = [];
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'public', 'models', 'index.json'), 'utf8'));
+      if (Array.isArray(manifest.models)) staticModels.push(...manifest.models);
+    } catch { /* no static models */ }
+    // user-uploaded models
     const names = loadIndex();
     const files = fs.readdirSync(UPLOADS).filter(f => !f.startsWith('.') && f !== '.names.json');
-    const models = files.map(f => {
+    const uploads = files.map(f => {
       const st = fs.statSync(path.join(UPLOADS, f));
       return { id: f, name: names[f] || f, url: `/uploads/${encodeURIComponent(f)}`, size: st.size, added: st.mtimeMs };
     });
-    res.json({ models });
+    res.json({ models: [...staticModels, ...uploads] });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

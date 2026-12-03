@@ -1,0 +1,34 @@
+{
+  "models": [
+    {
+      "id": "static_assassin.glb",
+      "name": "assassin.glb",
+      "url": "/models/assassin.glb",
+      "size": 417104
+    },
+    {
+      "id": "static_berserker.glb",
+      "name": "berserker.glb",
+      "url": "/models/berserker.glb",
+      "size": 394992
+    },
+    {
+      "id": "static_knight.glb",
+      "name": "knight.glb",
+      "url": "/models/knight.glb",
+      "size": 489436
+    },
+    {
+      "id": "static_mage.glb",
+      "name": "mage.glb",
+      "url": "/models/mage.glb",
+      "size": 449784
+    },
+    {
+      "id": "static_ranger.glb",
+      "name": "ranger.glb",
+      "url": "/models/ranger.glb",
+      "size": 428752
+    }
+  ]
+}
