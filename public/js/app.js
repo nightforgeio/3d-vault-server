@@ -4,27 +4,61 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { characters as showcaseChars, statsOf as showcaseStats } from './characters.js';
 
-/* ---------------- Server API (Render backend) ---------------- */
-async function apiList() {
-  const r = await fetch('/api/models');
-  if (!r.ok) throw new Error('Failed to list models');
-  const d = await r.json();
-  return d.models || [];
-}
-async function apiUpload(file) {
-  const fd = new FormData();
-  fd.append('model', file);
-  const r = await fetch('/api/upload', { method: 'POST', body: fd });
-  if (!r.ok) {
-    let msg = 'Upload failed';
-    try { const d = await r.json(); if (d.error) msg = d.error; } catch {}
-    throw new Error(msg);
+/* ---------------- Backend (Render) sync ---------------- */
+// Same-origin on the Render host; override for GitHub Pages.
+const API_BASE = (location.host.includes('onrender.com'))
+  ? ''
+  : 'https://threed-vault-server.onrender.com';
+
+async function fetchServerModels() {
+  try {
+    const res = await fetch(`${API_BASE}/api/models`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return data.models || [];
+  } catch {
+    return []; // offline / not deployed
   }
-  return r.json();
 }
-async function apiDelete(id) {
-  const r = await fetch('/api/models/' + encodeURIComponent(id), { method: 'DELETE' });
-  if (!r.ok) throw new Error('Delete failed');
+
+async function fetchModelBlob(url) {
+  const res = await fetch(`${API_BASE}${url}`);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return await res.blob();
+}
+
+/* ---------------- IndexedDB storage ---------------- */
+const DB_NAME = '3d-vault', DB_VER = 1, STORE = 'models';
+let db;
+function openDB() {
+  return new Promise((res, rej) => {
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = () => { req.result.createObjectStore(STORE, { keyPath: 'id' }); };
+    req.onsuccess = () => { db = req.result; res(); };
+    req.onerror = () => rej(req.error);
+  });
+}
+function dbAll() {
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, 'readonly');
+    const rq = tx.objectStore(STORE).getAll();
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error);
+  });
+}
+function dbPut(v) {
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).put(v);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
+}
+function dbDel(id) {
+  return new Promise((res, rej) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).delete(id);
+    tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  });
 }
 
 /* ---------------- utils ---------------- */
@@ -45,12 +79,11 @@ function extOf(name) {
   return e === 'glb' ? 'glb' : e === 'gltf' ? 'gltf' : e === 'obj' ? 'obj' : null;
 }
 
-function loadModel(src, ext) {
+function loadModel(blob, ext) {
   return new Promise((res, rej) => {
-    const isBlob = typeof src !== 'string';
-    const url = isBlob ? URL.createObjectURL(src) : src;
-    const onDone = gltf => { if (isBlob) URL.revokeObjectURL(url); res(gltf); };
-    const onErr = e => { if (isBlob) URL.revokeObjectURL(url); rej(e); };
+    const url = URL.createObjectURL(blob);
+    const onDone = gltf => { URL.revokeObjectURL(url); res(gltf); };
+    const onErr = e => { URL.revokeObjectURL(url); rej(e); };
     if (ext === 'obj') {
       new OBJLoader().load(url, obj => onDone({ scene: obj, animations: [] }), undefined, onErr);
     } else {
@@ -160,13 +193,11 @@ function buildCard(mdl) {
   thumb.appendChild(label);
   const name = document.createElement('div'); name.className='card-name'; name.textContent = mdl.name;
   const meta = document.createElement('div'); meta.className='card-meta';
-  meta.textContent = mdl.stats
-    ? `${fmt(mdl.stats.triangles)} tris · ${fmt(mdl.stats.vertices)} verts`
-    : (mdl.size ? `${(mdl.size/1024).toFixed(1)} KB` : '');
+  meta.textContent = `${fmt(mdl.stats.triangles)} tris · ${fmt(mdl.stats.vertices)} verts`;
   card.append(thumb, name, meta);
   const c = document.createElement('canvas'); c.width=220; c.height=220; thumb.appendChild(c);
   if (mdl.kind === 'showcase') renderThumbShowcase(c, mdl.buildKey, mdl.stats);
-  else renderThumb(c, mdl.url, mdl.ext, mdl.stats);
+  else renderThumb(c, mdl.blob, mdl.ext, mdl.stats);
   card.onclick = () => openDetail(mdl.id);
   return card;
 }
@@ -198,11 +229,7 @@ function renderThumbShowcase(canvas, buildKey, stats) {
 }
 
 async function renderLibrary() {
-  const serverModels = await apiList();
-  models = serverModels.map(m => {
-    const ext = (m.name.split('.').pop() || '').toLowerCase();
-    return { id: m.id, kind: 'upload', name: m.name, ext, url: m.url, size: m.size, added: m.added };
-  });
+  models = await dbAll();
   grid.innerHTML = '';
   // Showcase section (built-in high-poly characters)
   for (const [key, def] of Object.entries(showcaseChars)) {
@@ -210,8 +237,24 @@ async function renderLibrary() {
     const mdl = { id: 'sc_' + key, kind: 'showcase', name: def.name, ext: 'showcase', stats: st, buildKey: key };
     grid.appendChild(buildCard(mdl));
   }
-  // Uploaded models section
+  // Server-backed models (from Render backend)
+  const serverModels = await fetchServerModels();
+  for (const sm of serverModels) {
+    try {
+      const blob = await fetchModelBlob(sm.url);
+      const gltf = await loadModel(blob, extOf(sm.name));
+      const stats = analyzeScene(gltf.scene);
+      stats.hasAnimations = (gltf.animations && gltf.animations.length) > 0;
+      const mdl = { id: 'svr_' + sm.id, kind: 'server', name: sm.name, ext: extOf(sm.name), blob, stats };
+      models.push(mdl);
+      grid.appendChild(buildCard(mdl));
+    } catch {
+      // skip unreadable server model
+    }
+  }
+  // Locally uploaded models section
   for (const mdl of models) {
+    if (mdl.kind === 'server') continue;
     grid.appendChild(buildCard(mdl));
   }
   empty.classList.toggle('hidden', true);
@@ -253,20 +296,11 @@ function renderThumb(canvas, blob, ext, stats) {
 }
 
 /* ---------------- Detail view ---------------- */
-async function openDetail(id) {
+function openDetail(id) {
   const mdl = models.find(m => m.id === id);
   if (!mdl) return;
   lib.classList.add('hidden'); det.classList.remove('hidden');
   buildViewer(mdl);
-  if (mdl.kind === 'upload' && !mdl.stats) {
-    try {
-      const gltf = await loadModel(mdl.url, mdl.ext);
-      mdl.stats = analyzeScene(gltf.scene);
-      mdl.stats.hasAnimations = (gltf.animations && gltf.animations.length) > 0;
-    } catch (e) {
-      mdl.stats = { vertices:0, triangles:0, materials:{ size:0 }, meshes:0, dims:null };
-    }
-  }
   buildPanel(mdl);
 }
 function showLibrary() {
@@ -301,7 +335,7 @@ function buildViewer(mdl) {
 
   const loadPromise = mdl.kind === 'showcase'
     ? Promise.resolve({ scene: showcaseChars[mdl.buildKey].build(), animations: [] })
-    : loadModel(mdl.url, mdl.ext);
+    : loadModel(mdl.blob, mdl.ext);
 
   loadPromise.then(({ scene: objs, animations }) => {
     const box = new THREE.Box3().setFromObject(objs);
@@ -369,14 +403,14 @@ function buildPanel(mdl) {
       <h3>Actions</h3>
       <div class="actions">
         <button class="btn primary" id="dl-btn">Download .glb</button>
-        ${mdl.kind === 'showcase' ? '' : '<button class="btn danger" id="del-btn">Delete</button>'}
+        ${(mdl.kind === 'showcase' || mdl.kind === 'server') ? '' : '<button class="btn danger" id="del-btn">Delete</button>'}
       </div>
     </div>
   `;
   const delBtn = $('#del-btn');
   if (delBtn) delBtn.onclick = async () => {
     if (!confirm('Delete this model from the vault?')) return;
-    await apiDelete(mdl.id); toast('Model deleted'); showLibrary(); renderLibrary();
+    await dbDel(mdl.id); toast('Model deleted'); showLibrary(); renderLibrary();
   };
   $('#dl-btn').onclick = () => {
     if (mdl.kind === 'showcase') {
@@ -396,9 +430,10 @@ function buildPanel(mdl) {
       return;
     }
     const a = document.createElement('a');
-    a.href = mdl.url;
+    a.href = URL.createObjectURL(mdl.blob);
     a.download = mdl.name;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   };
 }
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'"',"'":'&#39;'}[c])); }
@@ -413,10 +448,15 @@ $('#file-input').addEventListener('change', async e => {
     const ext = extOf(f.name);
     if (!ext) { toast(`Skipped ${f.name}: unsupported type`); continue; }
     try {
-      await apiUpload(f);
+      const blob = f;
+      const gltf = await loadModel(blob, ext);
+      const stats = analyzeScene(gltf.scene);
+      stats.hasAnimations = (gltf.animations && gltf.animations.length) > 0;
+      const id = uid();
+      await dbPut({ id, name: f.name, ext, blob, stats, added: Date.now() });
       done++;
     } catch (err) {
-      toast(`Upload failed ${f.name}: ${err.message || err}`);
+      toast(`Failed to load ${f.name}: ${err.message || err}`);
     }
   }
   if (done) toast(`Imported ${done} model${done>1?'s':''}`);
@@ -425,6 +465,6 @@ $('#file-input').addEventListener('change', async e => {
 
 /* ---------------- init ---------------- */
 (async () => {
-  try { await renderLibrary(); }
-  catch (e) { toast('Could not reach server: ' + e.message); }
+  await openDB();
+  await renderLibrary();
 })();
